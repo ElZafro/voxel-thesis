@@ -1,0 +1,242 @@
+#version 460
+#extension GL_EXT_debug_printf : enable
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D result_image;
+layout(set = 0, binding = 2) uniform sampler1D palette_texture;
+layout(buffer_reference) buffer CameraBuffer {
+    mat4 inv_view;
+    mat4 inv_proj;
+};
+
+struct SvoNode {
+    uint children_ptr;
+    uint packed_data;
+};
+layout(buffer_reference) buffer SvoNodeBuffer { SvoNode nodes[]; };
+struct LeafAttachment {
+    uint attachment;
+};
+layout(buffer_reference) buffer LeafAttachmentBuffer { LeafAttachment attachments[]; };
+layout(buffer_reference) buffer LeavesIndexBuffer { uint indices[]; };
+
+layout(buffer_reference) buffer UiBuffer {
+    int max_march_steps;
+    bool shadows;
+    vec3 sun_direction;
+};
+
+layout(push_constant) uniform PushConstants {
+    SvoNodeBuffer node_buffer;
+    LeafAttachmentBuffer attachment_buffer;
+    LeavesIndexBuffer leaves_index_buffer;
+
+    UiBuffer ui;
+    CameraBuffer camera_buffer;
+
+    vec3 world_size;
+}
+pc;
+
+const uint MAX_LEVELS = 10 * 2;
+
+uint get_child_desc_ptr(SvoNode node) { return node.children_ptr; }
+uint get_valid_mask(SvoNode node) { return node.packed_data & 0xFFu; }
+uint get_leaf_mask(SvoNode node) { return (node.packed_data >> 8u) & 0xFFu; }
+
+// Ray-AABB intersection
+bool intersect_aabb(vec3 ray_origin, vec3 ray_dir, vec3 aabb_min, vec3 aabb_max, out float t_min, out float t_max) {
+    vec3 inv_dir = vec3(1.0) / (ray_dir + vec3(1e-8));
+
+    vec3 t1 = (aabb_min - ray_origin) * inv_dir;
+    vec3 t2 = (aabb_max - ray_origin) * inv_dir;
+
+    vec3 tmin_vec = min(t1, t2);
+    vec3 tmax_vec = max(t1, t2);
+
+    t_min = max(max(tmin_vec.x, tmin_vec.y), tmin_vec.z);
+    t_max = min(min(tmax_vec.x, tmax_vec.y), tmax_vec.z);
+
+    return t_min <= t_max && t_max > 0.0;
+}
+
+// Calculate child octant bounds
+void get_child_bounds(vec3 parent_min, vec3 parent_size, uint child_idx, out vec3 child_min, out vec3 child_size) {
+    child_size = parent_size * 0.5;
+
+    uint x = child_idx & 1u;
+    uint y = (child_idx >> 1u) & 1u;
+    uint z = (child_idx >> 2u) & 1u;
+
+    child_min = parent_min + vec3(float(x), float(y), float(z)) * child_size;
+}
+
+vec3 compute_normal(vec3 hit_point, vec3 box_min, vec3 box_max) {
+    vec3 center = (box_min + box_max) * 0.5;
+    vec3 size = box_max - box_min;
+    vec3 local_hit = (hit_point - center) / (size * 0.5);
+
+    vec3 abs_local = abs(local_hit);
+
+    if (abs_local.x > abs_local.y && abs_local.x > abs_local.z) {
+        return vec3(sign(local_hit.x), 0.0, 0.0);
+    } else if (abs_local.y > abs_local.z) {
+        return vec3(0.0, sign(local_hit.y), 0.0);
+    } else {
+        return vec3(0.0, 0.0, sign(local_hit.z));
+    }
+}
+
+uint cast_ray(vec3 ray_origin, vec3 ray_dir, out vec3 hit_normal, out float hit_distance) {
+    float world_t_min, world_t_max;
+    if (!intersect_aabb(ray_origin, ray_dir, vec3(0.0), pc.world_size, world_t_min, world_t_max)) {
+        return 0u;
+    }
+
+    world_t_min = max(world_t_min, 0.0);
+
+    struct StackEntry {
+        uint node_index;
+        vec3 node_min;
+        vec3 node_size;
+        uint level;
+    };
+
+    StackEntry stack[16];
+    int stack_ptr = 0;
+
+    stack[0] = StackEntry(0u, vec3(0.0), pc.world_size, 0u);
+
+    float closest_t = 1e30;
+    uint hit_color = 0u;
+    vec3 best_normal = vec3(0.0, 1.0, 0.0);
+
+    while (stack_ptr >= 0) {
+        StackEntry current = stack[stack_ptr--];
+
+        if (current.level >= MAX_LEVELS) {
+            continue;
+        }
+
+        SvoNode node = pc.node_buffer.nodes[current.node_index];
+        uint valid_mask = get_valid_mask(node);
+        uint leaf_mask = get_leaf_mask(node);
+
+        vec3 node_max = current.node_min + current.node_size;
+        float node_t_min, node_t_max;
+        if (!intersect_aabb(ray_origin, ray_dir, current.node_min, node_max, node_t_min, node_t_max)) {
+            continue;
+        }
+
+        if (node_t_min >= closest_t) {
+            continue;
+        }
+
+        for (uint child_idx = 0u; child_idx < 8u; child_idx++) {
+            uint child_bit = 1u << child_idx;
+
+            if ((valid_mask & child_bit) == 0u) {
+                continue;
+            }
+
+            vec3 child_min, child_size;
+            get_child_bounds(current.node_min, current.node_size, child_idx, child_min, child_size);
+            vec3 child_max = child_min + child_size;
+
+            float child_t_min, child_t_max;
+            if (!intersect_aabb(ray_origin, ray_dir, child_min, child_max, child_t_min, child_t_max)) {
+                continue;
+            }
+
+            if (child_t_min >= closest_t) {
+                continue;
+            }
+
+            if ((leaf_mask & child_bit) != 0u) {
+                uint leaf_block_start = pc.leaves_index_buffer.indices[current.node_index];
+
+                uint leaf_count_before = bitCount(leaf_mask & (child_bit - 1u));
+                uint attachment_idx = leaf_block_start + leaf_count_before;
+
+                LeafAttachment attachment = pc.attachment_buffer.attachments[attachment_idx];
+                uint color_index = attachment.attachment & 0xFFu;
+
+                if (child_t_min < closest_t && color_index > 0u) {
+                    closest_t = child_t_min;
+                    hit_color = color_index;
+
+                    vec3 hit_point = ray_origin + ray_dir * child_t_min;
+                    best_normal = compute_normal(hit_point, child_min, child_max);
+                }
+            } else if (stack_ptr < 15) {
+                uint relative_non_leaf_ptr = get_child_desc_ptr(node);
+                uint absolute_non_leaf_ptr = current.node_index + relative_non_leaf_ptr;
+                uint non_leaf_count_before = bitCount((valid_mask & ~leaf_mask) & (child_bit - 1u));
+                uint child_node_idx = absolute_non_leaf_ptr + non_leaf_count_before;
+
+                stack[++stack_ptr] = StackEntry(child_node_idx, child_min, child_size, current.level + 1u);
+            }
+        }
+    }
+
+    if (hit_color > 0u) {
+        hit_normal = best_normal;
+        hit_distance = closest_t;
+    }
+
+    return hit_color;
+}
+
+void main() {
+
+    ivec2 pixel_coords = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 image_size = imageSize(result_image);
+
+    if (pixel_coords.x >= image_size.x || pixel_coords.y >= image_size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(pixel_coords) + 0.5) / vec2(image_size);
+    vec2 ndc = uv * 2.0 - 1.0;
+
+    vec4 clip_pos = vec4(ndc, 1.0, 1.0);
+    vec4 view_pos = pc.camera_buffer.inv_proj * clip_pos;
+    view_pos /= view_pos.w;
+
+    vec3 ray_dir_view = normalize(view_pos.xyz);
+    vec3 ray_dir_world = normalize((pc.camera_buffer.inv_view * vec4(ray_dir_view, 0.0)).xyz);
+    vec3 ray_origin_world = (pc.camera_buffer.inv_view * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+
+    vec3 hit_normal;
+    float hit_distance;
+    uint color_index = cast_ray(ray_origin_world, ray_dir_world, hit_normal, hit_distance);
+
+    vec3 color = vec3(0.5, 0.7, 1.0);
+
+    if (color_index > 0) {
+        vec3 base_color = texelFetch(palette_texture, int(color_index), 0).rgb;
+        float diffuse_intensity = max(0.0, dot(hit_normal, normalize(pc.ui.sun_direction)));
+        float ambient_intensity = 0.3;
+        float shadow_factor = 1.0;
+        if (pc.ui.shadows) {
+            vec3 hit_point = ray_origin_world + ray_dir_world * hit_distance;
+
+            float epsilon = 0.01;
+            vec3 shadow_ray_origin = hit_point + hit_normal * epsilon;
+
+            vec3 dummy_normal;
+            float dummy_dist;
+            uint shadow_hit_id = cast_ray(shadow_ray_origin, pc.ui.sun_direction, dummy_normal, dummy_dist);
+
+            if (shadow_hit_id > 0) {
+                shadow_factor = 0.0;
+            }
+        }
+
+        color = base_color * (diffuse_intensity * shadow_factor + ambient_intensity);
+    }
+
+    imageStore(result_image, pixel_coords, vec4(color, 1.0));
+}

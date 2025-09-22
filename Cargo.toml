@@ -1,0 +1,28 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2024"
+
+[profile.dev]
+opt-level = 1
+incremental = true
+
+[profile.release]
+debug = true
+
+[dependencies]
+ash = { version = "0.38.0", features = ["linked"] }
+ash-window = "0.13.0"
+bytemuck = "1.23.1"
+color-eyre = "0.6.3"
+dot_vox = "5.1.1"
+egui = { version = "0.31.1", default-features = false }
+egui-winit = "0.31.1"
+env_logger = "0.11.8"
+glam = { version = "0.30.5", features = ["bytemuck"] }
+gpu-allocator = "0.27.0"
+log = "0.4.27"
+winit = "0.30.9"
+
+[build-dependencies]
+color-eyre = "0.6.3"
