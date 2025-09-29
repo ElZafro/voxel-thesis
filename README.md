@@ -1,4 +1,4 @@
-# A Study of Advanced Voxel Rendering Techniques
+# A Study on Advanced Voxel Rendering Techniques
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
